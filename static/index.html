@@ -1,0 +1,105 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>字幕くん overlay</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+  #wrap {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 0 3vw 2.5vh; box-sizing: border-box;
+    opacity: 1; transition: opacity .5s;
+  }
+  #wrap.hidden { opacity: 0; }
+  .line {
+    color: #fff;
+    font-family: "UD Digi Kyokasho N-B", "UD Digi Kyokasho NP-B", "UD デジタル教科書体", "Yu Gothic", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Meiryo", sans-serif;
+    font-weight: 700;
+    font-size: var(--fs, 34px);
+    line-height: 1.4;
+    text-align: center;
+    word-break: break-all;
+    /* outline via layered shadows: text-stroke + calc() is flaky across engines */
+    text-shadow:
+      0 0 .18em #000,
+      .06em .06em 0 #000, -.06em .06em 0 #000,
+      .06em -.06em 0 #000, -.06em -.06em 0 #000,
+      .06em 0 0 #000, -.06em 0 0 #000,
+      0 .06em 0 #000, 0 -.06em 0 #000,
+      0 .1em .25em rgba(0,0,0,.8);
+  }
+  .line.partial { opacity: .6; }
+</style>
+<div id="wrap"></div>
+<script>
+"use strict";
+const wrap = document.getElementById("wrap");
+let settings = { fontSize: 34, maxLines: 3, clearSeconds: 8 };
+let lines = [];            // committed line elements, oldest first
+const live = document.createElement("div");
+live.className = "line partial";
+let clearTimer = null;
+
+function applySettings() {
+  document.documentElement.style.setProperty("--fs", settings.fontSize + "px");
+  while (lines.length > settings.maxLines) lines.shift().remove();
+  poke();
+}
+
+// activity: show text, (re)arm the auto-clear timer
+function poke() {
+  wrap.classList.remove("hidden");
+  if (clearTimer) clearTimeout(clearTimer);
+  if (settings.clearSeconds > 0) {
+    clearTimer = setTimeout(clearAll, settings.clearSeconds * 1000);
+  }
+}
+
+function clearAll() {
+  lines.forEach(el => el.remove());
+  lines = [];
+  live.remove();
+  live.textContent = "";
+  wrap.classList.add("hidden");
+}
+
+function commit(text) {
+  if (!text.trim()) return;
+  const el = document.createElement("div");
+  el.className = "line";
+  el.textContent = text;
+  if (live.parentNode === wrap) wrap.insertBefore(el, live); else wrap.appendChild(el);
+  lines.push(el);
+  while (lines.length > settings.maxLines) lines.shift().remove();
+  live.textContent = "";
+  poke();
+}
+
+function partial(text) {
+  if (!text.trim()) {
+    live.remove();
+    return;
+  }
+  live.textContent = text;
+  if (live.parentNode !== wrap) wrap.appendChild(live);
+  poke();
+}
+
+function onMessage(ev) {
+  const m = JSON.parse(ev.data);
+  if (m.type === "commit") commit(m.text);
+  else if (m.type === "partial") partial(m.text);
+  else if (m.type === "settings") {
+    settings = { fontSize: m.fontSize, maxLines: m.maxLines, clearSeconds: m.clearSeconds };
+    applySettings();
+  }
+}
+
+// initial settings, then live updates over SSE
+fetch("/api/settings").then(r => r.json()).then(s => {
+  settings = { fontSize: s.font_size, maxLines: s.max_lines, clearSeconds: s.clear_seconds };
+  applySettings();
+}).catch(() => {});
+
+const es = new EventSource("/events");
+es.onmessage = onMessage;
+</script>

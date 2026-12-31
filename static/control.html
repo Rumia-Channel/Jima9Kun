@@ -1,0 +1,163 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>字幕くん コントロール</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; padding: 24px;
+    background: #17191d; color: #e8e8e8;
+    font-family: "Yu Gothic", "Meiryo", sans-serif;
+    max-width: 720px;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .obs {
+    background: #22262c; border-radius: 8px; padding: 10px 14px; margin-bottom: 24px;
+    font-size: 14px; line-height: 1.7;
+  }
+  .obs code { background: #111; padding: 2px 8px; border-radius: 4px; user-select: all; }
+  fieldset { border: 1px solid #333; border-radius: 8px; margin-bottom: 20px; padding: 14px 18px; }
+  legend { padding: 0 6px; font-size: 14px; color: #aaa; }
+  .row { display: flex; align-items: center; gap: 14px; margin: 12px 0; }
+  .row label { width: 170px; font-size: 14px; }
+  input[type=range] { flex: 1; }
+  input[type=number] {
+    width: 64px; background: #111; color: #fff; border: 1px solid #444;
+    border-radius: 4px; padding: 4px 6px; font-size: 14px;
+  }
+  textarea {
+    width: 100%; box-sizing: border-box; height: 180px;
+    background: #111; color: #fff; border: 1px solid #444; border-radius: 6px;
+    padding: 10px; font-family: monospace; font-size: 13px; resize: vertical;
+  }
+  button {
+    background: #3a7bfd; color: #fff; border: 0; border-radius: 6px;
+    padding: 8px 22px; font-size: 14px; cursor: pointer;
+  }
+  button:active { opacity: .8; }
+  #saved { color: #6c6; font-size: 13px; margin-left: 12px; }
+  .hint { font-size: 12px; color: #888; line-height: 1.7; white-space: pre-line; }
+  #preview {
+    background: #000; border-radius: 8px; padding: 14px 18px; min-height: 90px;
+    font-size: 18px; line-height: 1.6;
+  }
+  #preview .partial { opacity: .55; }
+  #preview .dim { color: #666; font-size: 13px; }
+</style>
+
+<h1>字幕くん コントロール</h1>
+<div class="obs">
+  OBS ブラウザソースの URL: <code id="obsurl"></code><br>
+  <span class="hint">幅は配信画面に合わせる (例 1280)。高さは行数 × 文字サイズ × 1.5 程度。</span>
+</div>
+
+<fieldset>
+  <legend>表示設定</legend>
+  <div class="row">
+    <label>文字サイズ (px)</label>
+    <input type="range" id="fontSizeR" min="12" max="96" step="1">
+    <input type="number" id="fontSize" min="8" max="200">
+  </div>
+  <div class="row">
+    <label>表示する文の数</label>
+    <input type="range" id="maxLinesR" min="1" max="8" step="1">
+    <input type="number" id="maxLines" min="1" max="20">
+  </div>
+  <div class="row">
+    <label>字幕が消えるまでの秒数</label>
+    <input type="range" id="clearSecondsR" min="0" max="30" step="0.5">
+    <input type="number" id="clearSeconds" min="0" max="600" step="0.5">
+  </div>
+  <div class="hint">秒数 0 = 自動で消えない。タイマーは発話があるたびリセットされる。</div>
+</fieldset>
+
+<fieldset>
+  <legend>辞書 (dict.txt)</legend>
+  <div class="hint">1行1エントリ。語句だけの行 = ホットワード (その語が認識されやすくなる)。
+「誤=>正」の行 = 置換ルール (表示前に確実に直したい誤変換用)。# で始まる行はコメント。</div>
+  <textarea id="dict" spellcheck="false" placeholder="原神&#10;モンスターハンターワイルズ&#10;げんしん=>原神"></textarea>
+  <div style="margin-top:10px">
+    <button id="saveDict">辞書を保存</button><span id="saved"></span>
+  </div>
+</fieldset>
+
+<fieldset>
+  <legend>プレビュー</legend>
+  <div id="preview"><span class="dim">認識結果がここに出ます</span></div>
+</fieldset>
+
+<script>
+"use strict";
+document.getElementById("obsurl").textContent = location.origin + "/";
+
+const ids = ["fontSize", "maxLines", "clearSeconds"];
+const num = {}, rng = {};
+for (const id of ids) {
+  num[id] = document.getElementById(id);
+  rng[id] = document.getElementById(id + "R");
+}
+
+function readSettings() {
+  return {
+    font_size: Number(num.fontSize.value),
+    max_lines: Number(num.maxLines.value),
+    clear_seconds: Number(num.clearSeconds.value),
+  };
+}
+
+function showSettings(s) {
+  num.fontSize.value = rng.fontSizeR.value = s.font_size;
+  num.maxLines.value = rng.maxLinesR.value = s.max_lines;
+  num.clearSeconds.value = rng.clearSecondsR.value = s.clear_seconds;
+}
+
+let postTimer = null;
+function postSettings() {
+  clearTimeout(postTimer);
+  postTimer = setTimeout(() => {
+    fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(readSettings()),
+    });
+  }, 150);
+}
+
+for (const id of ids) {
+  num[id].addEventListener("input", () => { rng[id].value = num[id].value; postSettings(); });
+  rng[id].addEventListener("input", () => { num[id].value = rng[id].value; postSettings(); });
+}
+
+fetch("/api/settings").then(r => r.json()).then(showSettings);
+fetch("/api/dict").then(r => r.text()).then(t => { document.getElementById("dict").value = t; });
+
+document.getElementById("saveDict").addEventListener("click", async () => {
+  const res = await fetch("/api/dict", { method: "POST", body: document.getElementById("dict").value });
+  const el = document.getElementById("saved");
+  el.textContent = res.ok ? "保存しました (次の認識から適用)" : "保存に失敗しました";
+  setTimeout(() => { el.textContent = ""; }, 3000);
+});
+
+// live preview: same stream the overlay gets
+const preview = document.getElementById("preview");
+let cur = null;
+const es = new EventSource("/events");
+es.onmessage = ev => {
+  const m = JSON.parse(ev.data);
+  if (m.type === "commit" && m.text.trim()) {
+    if (cur) { cur.remove(); cur = null; }
+    const div = document.createElement("div");
+    div.textContent = m.text;
+    preview.appendChild(div);
+    while (preview.children.length > 4) preview.firstChild.remove();
+  } else if (m.type === "partial") {
+    if (!m.text.trim()) { if (cur) { cur.remove(); cur = null; } return; }
+    if (!cur) {
+      cur = document.createElement("div");
+      cur.className = "partial";
+      preview.appendChild(cur);
+    }
+    cur.textContent = m.text;
+  }
+};
+</script>
