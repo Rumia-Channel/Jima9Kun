@@ -40,6 +40,14 @@ struct Cli {
     /// Read this WAV instead of the microphone (test input)
     #[arg(long)]
     file: Option<PathBuf>,
+
+    /// Record the recognizer's 16 kHz input to this WAV (diagnostics)
+    #[arg(long)]
+    record: Option<PathBuf>,
+
+    /// Noise gate open threshold (input RMS, e.g. 0.008); 0 disables the gate
+    #[arg(long)]
+    gate: Option<f32>,
 }
 
 fn main() -> Result<()> {
@@ -85,8 +93,9 @@ fn main() -> Result<()> {
     {
         let shared = shared.clone();
         let lang = cli.lang.clone();
+        let record = cli.record.clone();
         std::thread::spawn(move || {
-            if let Err(e) = asr::run(models, &lang, audio_rx, src_rate, shared) {
+            if let Err(e) = asr::run(models, &lang, audio_rx, src_rate, shared, record, cli.gate) {
                 eprintln!("asr thread died: {e}");
                 std::process::exit(1);
             }

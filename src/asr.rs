@@ -15,6 +15,8 @@ pub fn run(
     rx: Receiver<Vec<f32>>,
     src_rate: u32,
     shared: Shared,
+    record: Option<std::path::PathBuf>,
+    gate_open: Option<f32>,
 ) -> Result<()> {
     let mut session = tinyasr::Session::new(&models, lang, tinyasr::Options {
         clock: None,
@@ -29,6 +31,10 @@ pub fn run(
     let mut dict_generation = u64::MAX;
     let mut resampler = To16k::new(src_rate)?;
     let mut samples: Vec<f32> = Vec::new();
+    let mut gate = Gate::new(gate_open);
+    let mut gated: Vec<f32> = Vec::new();
+    // raw s16le mono at 16 kHz: headerless on purpose, a killed process must not corrupt the capture
+    let mut wav = record.map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("record file")));
 
     while let Ok(chunk) = rx.recv() {
         // hot-reload dictionary when the control page saves a new one
@@ -48,8 +54,19 @@ pub fn run(
         if samples.is_empty() {
             continue;
         }
-        let events = session.push(&samples);
+        if let Some(w) = wav.as_mut() {
+            use std::io::Write;
+            for &s in &samples {
+                w.write_all(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).ok();
+            }
+        }
+        gate.push(&samples, &mut gated);
         samples.clear();
+        if gated.is_empty() {
+            continue;
+        }
+        let events = session.push(&gated);
+        gated.clear();
         if events.is_empty() {
             continue;
         }
@@ -95,6 +112,85 @@ fn join_words(words: &[tinyasr::Word]) -> String {
         s.push_str(&w.text);
     }
     s
+}
+
+/// Noise gate: without one, silero + the decoder hallucinate short replies ("はい。", "うん。")
+/// out of plain microphone hiss, which would spam phantom subtitles whenever the streamer is quiet.
+/// Gated frames are replaced with zeros, never dropped: pauses must stay in the timeline or
+/// sentence-end detection has nothing to see.
+///
+/// Lookahead design: output trails input by 15 frames (300 ms), while the open/close decision looks
+/// at the incoming frame. The gate therefore opens 300 ms before loud audio reaches the output, so
+/// quiet consonants at speech onset survive with zero timeline distortion. Opens after 2 frames
+/// (40 ms) above `t_open`, closes after 15 frames (300 ms) below `t_close` (half of t_open).
+struct Gate {
+    t_open: f32,
+    t_close: f32,
+    open: bool,
+    above: usize,
+    below: usize,
+    rem: Vec<f32>,   // input not yet making a whole frame
+    delay: Vec<f32>, // ring of the newest frames; output is its oldest
+    head: usize,
+}
+
+const GATE_FRAME: usize = 320; // 20 ms at 16 kHz
+const GATE_DELAY: usize = 15; // frames of lookahead = pre-roll at onset
+const GATE_OPEN_FRAMES: usize = 2;
+const GATE_CLOSE_FRAMES: usize = 15;
+
+impl Gate {
+    /// `t_open` of 0 disables gating; None uses the default for typical desktop mic noise floors.
+    fn new(t_open: Option<f32>) -> Gate {
+        let t_open = t_open.unwrap_or(0.010);
+        Gate {
+            t_open,
+            t_close: t_open * 0.5,
+            open: true, // a session's first seconds carry the greeting; floor is unmeasured
+            above: 0,
+            below: 0,
+            rem: Vec::new(),
+            delay: vec![0.0; GATE_DELAY * GATE_FRAME],
+            head: 0,
+        }
+    }
+
+    fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if self.t_open <= 0.0 {
+            out.extend_from_slice(input);
+            return;
+        }
+        self.rem.extend_from_slice(input);
+        let n = self.rem.len() / GATE_FRAME * GATE_FRAME;
+        let frames: Vec<f32> = self.rem.drain(..n).collect();
+        let cap = self.delay.len();
+        for frame in frames.chunks_exact(GATE_FRAME) {
+            // decide on the incoming (future) frame…
+            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / GATE_FRAME as f32).sqrt();
+            if self.open {
+                self.below = if rms < self.t_close { self.below + 1 } else { 0 };
+                if self.below >= GATE_CLOSE_FRAMES {
+                    self.open = false;
+                    self.below = 0;
+                }
+            } else {
+                self.above = if rms > self.t_open { self.above + 1 } else { 0 };
+                if self.above >= GATE_OPEN_FRAMES {
+                    self.open = true;
+                    self.above = 0;
+                }
+            }
+            // …then emit the frame from GATE_DELAY frames ago with the current state
+            let at = self.head % cap;
+            if self.open {
+                out.extend_from_slice(&self.delay[at..at + GATE_FRAME]);
+            } else {
+                out.extend(std::iter::repeat(0.0).take(GATE_FRAME));
+            }
+            self.delay[at..at + GATE_FRAME].copy_from_slice(frame);
+            self.head = (self.head + GATE_FRAME) % cap;
+        }
+    }
 }
 
 /// Streaming resampler to 16 kHz. Input chunks are arbitrary length; rubato works on fixed-size
