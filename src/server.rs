@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::audio::CaptureCmd;
 use crate::dict::Dict;
 use crate::settings::Settings;
 
@@ -20,6 +21,7 @@ pub struct Shared {
     pub tx: broadcast::Sender<String>,
     pub settings: Arc<RwLock<Settings>>,
     pub dict: Arc<RwLock<Dict>>,
+    pub capture_cmd: Option<std::sync::mpsc::Sender<CaptureCmd>>,
 }
 
 impl Shared {
@@ -52,6 +54,7 @@ pub async fn serve(port: u16, shared: Shared) -> Result<()> {
         .route("/api/settings", post(post_settings))
         .route("/api/dict", get(get_dict))
         .route("/api/dict", post(post_dict))
+        .route("/api/devices", get(get_devices))
         .with_state(shared);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
@@ -83,9 +86,19 @@ async fn get_settings(State(shared): State<Shared>) -> Json<Settings> {
 async fn post_settings(State(shared): State<Shared>, Json(new): Json<Settings>) -> impl IntoResponse {
     let new = new.sanitized();
     new.save();
+    let device_changed = shared.settings.read().unwrap().device != new.device;
     *shared.settings.write().unwrap() = new.clone();
+    if device_changed {
+        if let Some(cmd) = &shared.capture_cmd {
+            cmd.send(CaptureCmd::Switch(new.device.clone())).ok();
+        }
+    }
     shared.send_settings(&new);
     StatusCode::NO_CONTENT
+}
+
+async fn get_devices() -> Json<Vec<String>> {
+    Json(crate::audio::input_device_names())
 }
 
 async fn get_dict() -> impl IntoResponse {

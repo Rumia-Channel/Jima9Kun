@@ -37,6 +37,9 @@ pub struct Settings {
     /// Only the newest line at full size; older lines shrink and dim
     #[serde(default)]
     pub focus_latest: bool,
+    /// Input device name substring; empty = OS default
+    #[serde(default)]
+    pub device: String,
 }
 
 fn d_font() -> u32 {
@@ -81,6 +84,7 @@ impl Default for Settings {
             weight: d_weight(),
             anim: true,
             focus_latest: false,
+            device: String::new(),
         }
     }
 }

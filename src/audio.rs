@@ -1,11 +1,22 @@
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-/// Mono f32 chunks at the device's own sample rate.
-pub type AudioRx = Receiver<Vec<f32>>;
+/// What the recognition thread consumes.
+pub enum AudioMsg {
+    /// Mono f32 samples at the current capture rate.
+    Samples(Vec<f32>),
+    /// The capture (re)started on a device at this rate; rebuild rate-dependent state.
+    Rate(u32),
+}
+
+/// Commands the capture supervisor accepts; device switching is live, no restart needed.
+pub enum CaptureCmd {
+    /// Device name substring; empty string = OS default input.
+    Switch(String),
+}
 
 pub fn input_device_names() -> Vec<String> {
     let host = cpal::default_host();
@@ -14,8 +25,49 @@ pub fn input_device_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Start capturing the microphone. Returns (chunk receiver, sample rate, stream to keep alive).
-pub fn capture(device_match: Option<&str>) -> Result<(AudioRx, u32, cpal::Stream)> {
+/// Spawn the capture supervisor: owns the cpal stream, forwards audio as AudioMsg, rebuilds the
+/// stream when a Switch command arrives. The initial device opens before this returns, so a bad
+/// CLI/setting device name fails at startup rather than silently in the thread.
+pub fn supervise(initial: Option<&str>) -> Result<(Receiver<AudioMsg>, Sender<CaptureCmd>)> {
+    let (audio_tx, audio_rx) = mpsc::channel::<AudioMsg>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<CaptureCmd>();
+
+    let first = open_stream(initial, audio_tx.clone())?;
+    audio_tx.send(AudioMsg::Rate(first.rate)).ok();
+    let initial_owned = initial.map(|s| s.to_string());
+
+    std::thread::spawn(move || {
+        let mut current = first;
+        let mut device_match = initial_owned;
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                CaptureCmd::Switch(name) => {
+                    let want = if name.is_empty() { None } else { Some(name) };
+                    if want == device_match {
+                        continue;
+                    }
+                    device_match = want.clone();
+                    match open_stream(want.as_deref(), audio_tx.clone()) {
+                        Ok(new) => {
+                            drop(current.stream); // stop the old capture only after the new one plays
+                            audio_tx.send(AudioMsg::Rate(new.rate)).ok();
+                            current = new;
+                        }
+                        Err(e) => eprintln!("device switch failed: {e:#}"),
+                    }
+                }
+            }
+        }
+    });
+    Ok((audio_rx, cmd_tx))
+}
+
+struct Live {
+    stream: cpal::Stream,
+    rate: u32,
+}
+
+fn open_stream(device_match: Option<&str>, tx: Sender<AudioMsg>) -> Result<Live> {
     let host = cpal::default_host();
     let device = match device_match {
         Some(pat) => {
@@ -24,7 +76,7 @@ pub fn capture(device_match: Option<&str>) -> Result<(AudioRx, u32, cpal::Stream
                 .find(|d| {
                     d.description().map(|x| x.name().to_lowercase().contains(&pat)).unwrap_or(false)
                 })
-                .ok_or_else(|| anyhow!("no input device matching {pat:?}; run with --list-devices"))?
+                .ok_or_else(|| anyhow!("no input device matching {pat:?}"))?
         }
         None => host.default_input_device().ok_or_else(|| anyhow!("no default input device"))?,
     };
@@ -34,56 +86,64 @@ pub fn capture(device_match: Option<&str>) -> Result<(AudioRx, u32, cpal::Stream
     let channels = config.channels() as usize;
     println!("input device: {name} ({rate} Hz, {channels} ch, {:?})", config.sample_format());
 
-    let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 =>         device.build_input_stream(
-            config.config(),
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let mono: Vec<f32> = if channels <= 1 {
-                    data.to_vec()
-                } else {
-                    data.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect()
-                };
-                let _ = tx.send(mono);
-            },
-            |e| eprintln!("input stream error: {e}"),
-            None,
-        )?,
-        cpal::SampleFormat::I16 =>         device.build_input_stream(
-            config.config(),
-            move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                let mono: Vec<f32> = data
-                    .chunks_exact(channels.max(1))
-                    .map(|f| f.iter().map(|&x| x as f32 / 32768.0).sum::<f32>() / f.len() as f32)
-                    .collect();
-                let _ = tx.send(mono);
-            },
-            |e| eprintln!("input stream error: {e}"),
-            None,
-        )?,
-        cpal::SampleFormat::U16 =>         device.build_input_stream(
-            config.config(),
-            move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                let mono: Vec<f32> = data
-                    .chunks_exact(channels.max(1))
-                    .map(|f| {
-                        f.iter().map(|&x| (x as f32 - 32768.0) / 32768.0).sum::<f32>() / f.len() as f32
-                    })
-                    .collect();
-                let _ = tx.send(mono);
-            },
-            |e| eprintln!("input stream error: {e}"),
-            None,
-        )?,
+        cpal::SampleFormat::F32 => {
+            let tx = tx.clone();
+            device.build_input_stream(
+                config.config(),
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    let mono: Vec<f32> = if channels <= 1 {
+                        data.to_vec()
+                    } else {
+                        data.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect()
+                    };
+                    let _ = tx.send(AudioMsg::Samples(mono));
+                },
+                |e| eprintln!("input stream error: {e}"),
+                None,
+            )?
+        }
+        cpal::SampleFormat::I16 => {
+            let tx = tx.clone();
+            device.build_input_stream(
+                config.config(),
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    let mono: Vec<f32> = data
+                        .chunks_exact(channels.max(1))
+                        .map(|f| f.iter().map(|&x| x as f32 / 32768.0).sum::<f32>() / f.len() as f32)
+                        .collect();
+                    let _ = tx.send(AudioMsg::Samples(mono));
+                },
+                |e| eprintln!("input stream error: {e}"),
+                None,
+            )?
+        }
+        cpal::SampleFormat::U16 => {
+            let tx = tx.clone();
+            device.build_input_stream(
+                config.config(),
+                move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                    let mono: Vec<f32> = data
+                        .chunks_exact(channels.max(1))
+                        .map(|f| {
+                            f.iter().map(|&x| (x as f32 - 32768.0) / 32768.0).sum::<f32>() / f.len() as f32
+                        })
+                        .collect();
+                    let _ = tx.send(AudioMsg::Samples(mono));
+                },
+                |e| eprintln!("input stream error: {e}"),
+                None,
+            )?
+        }
         other => bail!("unsupported input sample format {other:?}"),
     };
     stream.play()?;
-    Ok((rx, rate, stream))
+    Ok(Live { stream, rate })
 }
 
 /// Test input: stream a WAV file as pseudo-live mono chunks at its own rate,
-/// then keep sending silence so end-of-turn detection fires as with a quiet mic.
-pub fn feed_file(path: &Path) -> Result<(AudioRx, u32)> {
+/// then keep sending silence so utterance end detection fires as with a quiet mic.
+pub fn feed_file(path: &Path) -> Result<(Receiver<AudioMsg>, u32)> {
     let mut reader = hound::WavReader::open(path).with_context(|| format!("open {}", path.display()))?;
     let spec = reader.spec();
     if spec.bits_per_sample != 16 || spec.sample_format != hound::SampleFormat::Int {
@@ -103,21 +163,18 @@ pub fn feed_file(path: &Path) -> Result<(AudioRx, u32)> {
         samples.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect()
     };
 
-    let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    let (tx, rx) = mpsc::channel::<AudioMsg>();
     std::thread::spawn(move || {
-        let chunk = (rate as usize / 50).max(1); // 20 ms pieces
-        for piece in mono.chunks(chunk) {
-            if tx.send(piece.to_vec()).is_err() {
+        tx.send(AudioMsg::Rate(rate)).ok();
+        let chunk = (rate as usize) / 50; // 20 ms per piece, fed in real time
+        for piece in mono.chunks(chunk.max(1)) {
+            if tx.send(AudioMsg::Samples(piece.to_vec())).is_err() {
                 return;
             }
-            // realtime pacing: the recognizer budgets wall-clock work against audio position,
-            // so a test file must arrive at the speed a microphone would deliver it
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        // trailing silence, forever: lets VAD + end-of-turn close the last sentence
-        let silence = vec![0.0f32; chunk];
         loop {
-            if tx.send(silence.clone()).is_err() {
+            if tx.send(AudioMsg::Samples(vec![0.0; chunk.max(1)])).is_err() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

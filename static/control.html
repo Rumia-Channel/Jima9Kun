@@ -55,9 +55,21 @@
 
 <h1>字幕くん コントロール</h1>
 <div class="obs">
-  OBS ブラウザソースの URL: <code id="obsurl"></code><br>
-  <span class="hint">幅は配信画面に合わせる (例 1280)。高さは行数 × 文字サイズ × 1.5 程度。</span>
+  <b>OBS の設定手順</b><br>
+  1. ソース追加 → 「ブラウザ」<br>
+  2. URL にこれを貼る: <code id="obsurl"></code> <button id="copyurl" type="button" style="padding:2px 12px;font-size:12px">コピー</button><br>
+  3. 幅は配信画面に合わせる (例 1280)。高さは行数 × 文字サイズ × 1.5 程度<br>
+  <span class="hint">うまく表示されないときは幅 800・高さ 200 で試す。</span>
 </div>
+
+<fieldset>
+  <legend>入力デバイス</legend>
+  <div class="row">
+    <label>マイク</label>
+    <select id="device" style="flex:1"></select>
+  </div>
+  <div class="hint">変更は即時反映される。認識されないときはここで正しいマイクが選ばれているか確認。</div>
+</fieldset>
 
 <fieldset>
   <legend>表示設定</legend>
@@ -102,8 +114,8 @@
     </select>
   </div>
   <div class="row">
-    <label><input type="checkbox" id="anim"> 表示アニメーション</label>
-    <label><input type="checkbox" id="focus_latest"> 最新行だけ大きく</label>
+    <label style="width:auto"><input type="checkbox" id="anim"> 表示アニメーション</label>
+    <label style="width:auto"><input type="checkbox" id="focus_latest"> 最新行だけ大きく</label>
   </div>
   <div class="hint">秒数 0 = 自動で消えない。タイマーは発話があるたびリセットされる。
 「最新行だけ大きく」は古い行を縮小・減光する。</div>
@@ -130,7 +142,7 @@ document.getElementById("obsurl").textContent = location.origin + "/";
 
 const SLIDERS = { font_size: "fontSizeR", max_lines: "maxLinesR", clear_seconds: "clearSecondsR", box_opacity: "boxOpacityR" };
 const NUMERIC = ["font_size", "max_lines", "clear_seconds", "box_opacity"];
-const FIELDS = [...NUMERIC, "text_color", "outline_color", "box_color", "align", "weight", "anim", "focus_latest"];
+const FIELDS = [...NUMERIC, "text_color", "outline_color", "box_color", "align", "weight", "anim", "focus_latest", "device"];
 const el = {};
 for (const id of FIELDS) el[id] = document.getElementById(id);
 
@@ -139,6 +151,7 @@ function readSettings() {
   for (const id of NUMERIC) s[id] = Number(el[id].value);
   for (const id of ["text_color", "outline_color", "box_color", "align", "weight"]) s[id] = el[id].value;
   for (const id of ["anim", "focus_latest"]) s[id] = el[id].checked;
+  s.device = el.device.value;
   return s;
 }
 
@@ -178,6 +191,31 @@ for (const [id, rid] of Object.entries(SLIDERS)) {
 
 fetch("/api/settings").then(r => r.json()).then(showSettings);
 fetch("/api/dict").then(r => r.text()).then(t => { document.getElementById("dict").value = t; });
+
+// device dropdown: exact device names from the host, plus the OS default choice
+Promise.all([fetch("/api/devices").then(r => r.json()), fetch("/api/settings").then(r => r.json())]).then(([devs, s]) => {
+  const sel = el.device;
+  sel.innerHTML = "";
+  const def = document.createElement("option");
+  def.value = "";
+  def.textContent = "(OS 既定の入力)";
+  sel.appendChild(def);
+  for (const name of [...new Set(devs)]) {
+    const o = document.createElement("option");
+    o.value = name;
+    o.textContent = name;
+    sel.appendChild(o);
+  }
+  // the stored value is a substring match; pick the first device containing it
+  const hit = [...sel.options].find(o => o.value && o.value.toLowerCase().includes((s.device || "").toLowerCase()));
+  sel.value = hit ? hit.value : "";
+});
+
+document.getElementById("copyurl").addEventListener("click", async ev => {
+  await navigator.clipboard.writeText(document.getElementById("obsurl").textContent);
+  ev.target.textContent = "コピーした!";
+  setTimeout(() => { ev.target.textContent = "コピー"; }, 2000);
+});
 
 document.getElementById("saveDict").addEventListener("click", async () => {
   const res = await fetch("/api/dict", { method: "POST", body: document.getElementById("dict").value });

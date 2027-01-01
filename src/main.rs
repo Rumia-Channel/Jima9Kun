@@ -63,21 +63,23 @@ fn main() -> Result<()> {
     let dict = dict::Dict::load_or_default();
     let (tx, _) = tokio::sync::broadcast::channel::<String>(256);
 
+    // audio input: microphone or test wav; mic capture can switch devices live via /control
+    let device_setting = cli.device.clone().unwrap_or_else(|| settings.device.clone());
+    let (audio_rx, capture_cmd) = if let Some(wav) = &cli.file {
+        let (rx, _rate) = audio::feed_file(wav).context("wav input")?;
+        (rx, None)
+    } else {
+        let dev = if device_setting.is_empty() { None } else { Some(device_setting.as_str()) };
+        let (rx, cmd) = audio::supervise(dev).context("microphone")?;
+        (rx, Some(cmd))
+    };
+
     let shared = server::Shared {
         tx: tx.clone(),
         settings: Arc::new(RwLock::new(settings)),
         dict: Arc::new(RwLock::new(dict)),
+        capture_cmd,
     };
-
-    // audio input: microphone or test wav, both end up as mono f32 chunks at their own rate
-    let (audio_rx, src_rate, _stream) = if let Some(wav) = &cli.file {
-        let (rx, rate) = audio::feed_file(wav).context("wav input")?;
-        (rx, rate, None)
-    } else {
-        let (rx, rate, stream) = audio::capture(cli.device.as_deref()).context("microphone")?;
-        (rx, rate, Some(stream))
-    };
-    println!("input sample rate: {src_rate} Hz");
 
     {
         let shared = shared.clone();
@@ -85,7 +87,7 @@ fn main() -> Result<()> {
         let beam = cli.beam;
         let record = cli.record.clone();
         std::thread::spawn(move || {
-            if let Err(e) = asr::run(&model, beam, audio_rx, src_rate, shared, record) {
+            if let Err(e) = asr::run(&model, beam, audio_rx, asr::SR, shared, record) {
                 eprintln!("asr thread died: {e}");
                 std::process::exit(1);
             }

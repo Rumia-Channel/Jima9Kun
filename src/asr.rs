@@ -11,6 +11,7 @@ use anyhow::Result;
 use chibi_asr_v2::recognize::{Mode, Model, Options};
 use rubato::Resampler as _;
 
+use crate::audio::AudioMsg;
 use crate::server::Shared;
 
 pub const SR: u32 = 16000;
@@ -23,7 +24,7 @@ fn nfkc(s: &str) -> String {
 pub fn run(
     gguf_path: &std::path::Path,
     lang_beam: usize,
-    rx: Receiver<Vec<f32>>,
+    rx: Receiver<AudioMsg>,
     src_rate: u32,
     shared: Shared,
     record: Option<std::path::PathBuf>,
@@ -42,7 +43,17 @@ pub fn run(
     let mut words: Vec<String> = Vec::new();
     let mut engine = Engine::new(model, lang_beam);
 
-    while let Ok(chunk) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
+        let chunk = match msg {
+            AudioMsg::Rate(rate) => {
+                // device (re)started, possibly at a different rate: rebuild the resampler
+                resampler = To16k::new(rate)?;
+                println!("input sample rate: {rate} Hz");
+                continue;
+            }
+            AudioMsg::Samples(c) => c,
+        };
+
         // hot-reload the dictionary once per chunk; applies from the next utterance
         {
             let dict = shared.dict.read().unwrap();
