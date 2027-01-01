@@ -122,7 +122,7 @@ async fn license_chibi() -> impl IntoResponse {
 }
 
 async fn get_dict() -> impl IntoResponse {
-    let raw = std::fs::read_to_string(crate::dict::PATH).unwrap_or_default();
+    let raw = std::fs::read_to_string(crate::beside_exe(crate::dict::PATH)).unwrap_or_default();
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], raw)
 }
 

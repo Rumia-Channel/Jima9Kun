@@ -95,7 +95,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read_to_string(PATH)
+        std::fs::read_to_string(crate::beside_exe(PATH))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
@@ -103,7 +103,7 @@ impl Settings {
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(PATH, json);
+            let _ = std::fs::write(crate::beside_exe(PATH), json);
         }
     }
 

@@ -46,6 +46,15 @@ struct Cli {
     no_open: bool,
 }
 
+/// Resolve a state file name (settings.json, dict.txt) next to the executable,
+/// so launching from any working directory keeps one consistent configuration.
+pub fn beside_exe(name: &str) -> PathBuf {
+    match std::env::current_exe() {
+        Ok(exe) => exe.parent().map(|d| d.join(name)).unwrap_or_else(|| PathBuf::from(name)),
+        Err(_) => PathBuf::from(name),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 

@@ -16,7 +16,7 @@ pub const PATH: &str = "dict.txt";
 
 impl Dict {
     pub fn load_or_default() -> Dict {
-        let raw = std::fs::read_to_string(PATH).unwrap_or_default();
+        let raw = std::fs::read_to_string(crate::beside_exe(PATH)).unwrap_or_default();
         Dict::parse(raw)
     }
 
@@ -43,7 +43,7 @@ impl Dict {
 
     /// Save raw text to disk; the reloaded dict gets a bumped generation.
     pub fn update(raw: String) -> std::io::Result<Dict> {
-        std::fs::write(PATH, &raw)?;
+        std::fs::write(crate::beside_exe(PATH), &raw)?;
         Ok(Dict::parse(raw))
     }
 
