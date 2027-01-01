@@ -1,6 +1,7 @@
 /target
 /models
-/testdata
+/testdata/*
+!testdata/smoke.wav
 /.inspect
 settings.json
 dict.txt

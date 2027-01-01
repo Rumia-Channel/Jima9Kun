@@ -79,18 +79,22 @@ jobs:
         shell: pwsh
         run: cargo build --locked --release --bin Jima9Kun
 
+      # Runners have no microphone, so the smoke test feeds a wav instead of opening a device.
       - name: Smoke check the binary starts
         shell: pwsh
         run: |
           $p = Start-Process -PassThru -NoNewWindow `
             -FilePath target\release\Jima9Kun.exe `
-            -ArgumentList '--no-open','--port','18321' `
+            -ArgumentList '--no-open','--port','18321','--file','testdata\smoke.wav' `
             -RedirectStandardOutput smoke.log -RedirectStandardError smoke.err
-          Start-Sleep -Seconds 10
+          Start-Sleep -Seconds 12
           $alive = -not $p.HasExited
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          Get-Content smoke.log, smoke.err -ErrorAction SilentlyContinue
+          $out = Get-Content smoke.log, smoke.err -ErrorAction SilentlyContinue
+          $out
           if (-not $alive) { throw "Jima9Kun.exe exited during smoke test" }
+          if (-not ($out -match 'model loaded')) { throw "model did not load in smoke test" }
+          if (-not ($out -match '\+ 字幕テスト')) { throw "recognition produced no output in smoke test" }
 
       - name: Upload unsigned exe
         uses: actions/upload-artifact@v6
