@@ -89,6 +89,11 @@
     <input type="number" id="clear_seconds" min="0" max="600" step="0.5">
   </div>
   <div class="row">
+    <label>各行の表示時間 (秒)</label>
+    <input type="range" id="lineSecondsR" min="0" max="30" step="0.5">
+    <input type="number" id="line_seconds" min="0" max="600" step="0.5">
+  </div>
+  <div class="row">
     <label>文字の色</label>
     <input type="color" id="text_color">
     <label style="width:auto">縁取りの色</label>
@@ -117,7 +122,8 @@
     <label style="width:auto"><input type="checkbox" id="anim"> 表示アニメーション</label>
     <label style="width:auto"><input type="checkbox" id="focus_latest"> 最新行だけ大きく</label>
   </div>
-  <div class="hint">秒数 0 = 自動で消えない。タイマーは発話があるたびリセットされる。
+  <div class="hint">「字幕が消えるまでの秒数」は無音が続いたとき全部消えるまでの時間 (0 = 消えない)。
+「各行の表示時間」は発話中でも古い行が個別に消えていく時間 (0 = 消えない)。
 「最新行だけ大きく」は古い行を縮小・減光する。</div>
 </fieldset>
 
@@ -140,8 +146,8 @@
 "use strict";
 document.getElementById("obsurl").textContent = location.origin + "/";
 
-const SLIDERS = { font_size: "fontSizeR", max_lines: "maxLinesR", clear_seconds: "clearSecondsR", box_opacity: "boxOpacityR" };
-const NUMERIC = ["font_size", "max_lines", "clear_seconds", "box_opacity"];
+const SLIDERS = { font_size: "fontSizeR", max_lines: "maxLinesR", clear_seconds: "clearSecondsR", box_opacity: "boxOpacityR", line_seconds: "lineSecondsR" };
+const NUMERIC = ["font_size", "max_lines", "clear_seconds", "box_opacity", "line_seconds"];
 const FIELDS = [...NUMERIC, "text_color", "outline_color", "box_color", "align", "weight", "anim", "focus_latest", "device"];
 const el = {};
 for (const id of FIELDS) el[id] = document.getElementById(id);

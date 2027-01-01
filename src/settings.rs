@@ -40,6 +40,9 @@ pub struct Settings {
     /// Input device name substring; empty = OS default
     #[serde(default)]
     pub device: String,
+    /// Seconds a committed line stays before fading out even while speech continues; 0 = never
+    #[serde(default)]
+    pub line_seconds: f32,
 }
 
 fn d_font() -> u32 {
@@ -85,6 +88,7 @@ impl Default for Settings {
             anim: true,
             focus_latest: false,
             device: String::new(),
+            line_seconds: 0.0,
         }
     }
 }
@@ -108,6 +112,7 @@ impl Settings {
         self.font_size = self.font_size.clamp(8, 200);
         self.max_lines = self.max_lines.clamp(1, 20);
         self.clear_seconds = self.clear_seconds.clamp(0.0, 600.0);
+        self.line_seconds = self.line_seconds.clamp(0.0, 600.0);
         self.box_opacity = self.box_opacity.clamp(0, 100);
         if !valid_hex(&self.text_color) {
             self.text_color = d_text();

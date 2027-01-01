@@ -48,12 +48,24 @@ const wrap = document.getElementById("wrap");
 let settings = {
   font_size: 34, max_lines: 3, clear_seconds: 8,
   text_color: "#ffffff", outline_color: "#000000", box_color: "#000000", box_opacity: 0,
-  align: "center", weight: "bold", anim: true, focus_latest: false,
+  align: "center", weight: "bold", anim: true, focus_latest: false, line_seconds: 0,
 };
 let lines = [];            // committed line elements, oldest first
 const live = document.createElement("div");
 live.className = "line partial";
 let clearTimer = null;
+
+// per-line aging: a sweep retires lines older than line_seconds even while speech continues
+setInterval(() => {
+  if (settings.line_seconds <= 0) return;
+  const cutoff = Date.now() - settings.line_seconds * 1000;
+  let changed = false;
+  while (lines.length && (lines[0]._born || 0) < cutoff) {
+    lines.shift().remove();
+    changed = true;
+  }
+  if (changed) markOld();
+}, 500);
 
 function hexA(hex, pct) {
   const h = hex.replace("#", "");
@@ -105,6 +117,7 @@ function commit(text) {
   if (!text.trim()) return;
   const el = document.createElement("div");
   el.className = "line committed";
+  el._born = Date.now();
   el.textContent = text;
   if (live.parentNode === wrap) wrap.insertBefore(el, live); else wrap.appendChild(el);
   lines.push(el);
