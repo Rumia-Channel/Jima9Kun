@@ -164,7 +164,9 @@ struct Vad {
     floor: f32,
     speaking: bool,
     below: usize,
+    open_run: usize,
     preroll: Vec<f32>,
+    rem: Vec<f32>,
 }
 
 const VAD_FRAME: usize = 320; // 20 ms
@@ -180,17 +182,18 @@ impl Vad {
             floor: 0.001,
             speaking: false,
             below: 0,
+            open_run: 0,
             preroll: Vec::new(),
+            rem: Vec::new(),
         }
     }
 
     fn feed(&mut self, input: &[f32]) -> Vec<VadEvent> {
         let mut out = Vec::new();
-        let mut open_run = 0usize;
-        for frame in input.chunks(VAD_FRAME) {
-            if frame.len() < VAD_FRAME {
-                break; // sub-frame tail handled by the next call's worth of input; negligible loss
-            }
+        self.rem.extend_from_slice(input);
+        let n = self.rem.len() / VAD_FRAME * VAD_FRAME;
+        let frames: Vec<f32> = self.rem.drain(..n).collect();
+        for frame in frames.chunks_exact(VAD_FRAME) {
             let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt();
             if self.speaking {
                 out.push(VadEvent::Frame(frame.to_vec()));
@@ -213,14 +216,14 @@ impl Vad {
                     let drop = self.preroll.len() - VAD_PREROLL;
                     self.preroll.drain(..drop);
                 }
-                open_run = if rms > self.open_rms { open_run + 1 } else { 0 };
-                if open_run >= VAD_MIN_OPEN {
+                self.open_run = if rms > self.open_rms { self.open_run + 1 } else { 0 };
+                if self.open_run >= VAD_MIN_OPEN {
                     self.speaking = true;
                     self.below = 0;
                     out.push(VadEvent::Begin);
                     let pre = std::mem::take(&mut self.preroll);
                     out.push(VadEvent::Frame(pre));
-                    open_run = 0;
+                    self.open_run = 0;
                 }
             }
         }
