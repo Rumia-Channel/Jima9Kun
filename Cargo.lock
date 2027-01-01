@@ -9,6 +9,8 @@ dependencies = [
  "anyhow",
  "audioadapter-buffers",
  "axum",
+ "chibi-asr-v2",
+ "chibi-core",
  "clap",
  "cpal",
  "flate2",
@@ -249,6 +251,18 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "chibi-asr-v2"
+version = "0.1.0"
+dependencies = [
+ "chibi-core",
+ "serde_json",
+]
+
+[[package]]
+name = "chibi-core"
+version = "0.1.0"
 
 [[package]]
 name = "clap"
