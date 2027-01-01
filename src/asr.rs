@@ -21,6 +21,10 @@ fn nfkc(s: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The v2 int8 model baked into the executable so a bare copy of Jima9Kun.exe runs anywhere.
+/// An on-disk model file (default path or --model) takes precedence when present.
+static EMBEDDED_MODEL: &[u8] = include_bytes!("../models/chibi/chibi-runtime/chibi-asr-v2-int8.gguf");
+
 pub fn run(
     gguf_path: &std::path::Path,
     lang_beam: usize,
@@ -29,7 +33,14 @@ pub fn run(
     shared: Shared,
     record: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let bytes = chibi_core::memory::leak_aligned(&std::fs::read(gguf_path).map_err(|e| anyhow::anyhow!("read {}: {e}", gguf_path.display()))?);
+    // leak_aligned copies into its own aligned process-lifetime allocation, so no leak needed here
+    let bytes = match std::fs::read(gguf_path) {
+        Ok(v) => chibi_core::memory::leak_aligned(&v),
+        Err(e) => {
+            eprintln!("model file {} unreadable ({e}); using the model embedded in the exe", gguf_path.display());
+            chibi_core::memory::leak_aligned(EMBEDDED_MODEL)
+        }
+    };
     let file = chibi_core::gguf::read(bytes).map_err(|e| anyhow::anyhow!("gguf: {e}"))?;
     let model = Rc::new(Model::new(&file).map_err(|e| anyhow::anyhow!("model: {e}"))?);
     eprintln!("model loaded (chibi-asr-v2)");

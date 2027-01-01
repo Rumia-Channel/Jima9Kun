@@ -56,11 +56,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if !cli.model.exists() {
-        bail!(
-            "{} not found. Download with:\n  hf download simulacra-inc/chibi-asr-v2 chibi-runtime/chibi-asr-v2-int8.gguf --local-dir models/chibi",
-            cli.model.display()
-        );
+    // the default model is embedded in the exe; only an explicit --model path must exist
+    if cli.model != PathBuf::from("models/chibi/chibi-runtime/chibi-asr-v2-int8.gguf") && !cli.model.exists() {
+        bail!("{} not found", cli.model.display());
     }
 
     let settings = settings::Settings::load();
