@@ -96,23 +96,22 @@ fn main() -> Result<()> {
         });
     }
 
-    println!("overlay:  http://localhost:{}/", cli.port);
-    println!("control:  http://localhost:{}/control", cli.port);
-    println!("add the overlay URL as a browser source in OBS");
-
-    if !cli.no_open {
-        let url = format!("http://localhost:{}/control", cli.port);
-        std::thread::spawn(move || {
-            // give the listener a moment to bind so the browser does not hit a dead port
-            std::thread::sleep(std::time::Duration::from_millis(700));
-            // cmd's start treats the first quoted argument as a window title, hence the empty one
-            std::process::Command::new("cmd")
-                .args(["/c", "start", "", &url])
-                .spawn()
-                .ok();
-        });
-    }
-
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(server::serve(cli.port, shared))
+    rt.block_on(async {
+        let (listener, port) = server::bind_first_available(cli.port).await?;
+        if port != cli.port {
+            println!("port {} is busy, using {port} instead", cli.port);
+        }
+        println!("overlay:  http://localhost:{port}/");
+        println!("control:  http://localhost:{port}/control");
+        println!("add the overlay URL as a browser source in OBS");
+
+        if !cli.no_open {
+            // the listener is already bound, so the page can be opened right away
+            let url = format!("http://localhost:{port}/control");
+            std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn().ok();
+        }
+
+        server::serve(listener, shared).await
+    })
 }

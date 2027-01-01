@@ -45,7 +45,20 @@ impl Shared {
     }
 }
 
-pub async fn serve(port: u16, shared: Shared) -> Result<()> {
+/// Bind the first free port scanning upward from `want` (up to 100 candidates),
+/// so several instances or a busy default port do not kill the app.
+pub async fn bind_first_available(want: u16) -> Result<(tokio::net::TcpListener, u16)> {
+    let end = want.saturating_add(100);
+    for port in want..end {
+        match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(listener) => return Ok((listener, port)),
+            Err(_) => continue,
+        }
+    }
+    anyhow::bail!("no free TCP port in {want}..{end}")
+}
+
+pub async fn serve(listener: tokio::net::TcpListener, shared: Shared) -> Result<()> {
     let app = Router::new()
         .route("/", get(overlay))
         .route("/control", get(control))
@@ -58,7 +71,6 @@ pub async fn serve(port: u16, shared: Shared) -> Result<()> {
         .route("/license-chibi", get(license_chibi))
         .with_state(shared);
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }

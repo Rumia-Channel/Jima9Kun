@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Signing shares one Certum account; concurrent releases would race on the OTP session.
+concurrency:
+  group: jima9kun-release
+  cancel-in-progress: false
+
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  MODEL_URL: "https://huggingface.co/simulacra-inc/chibi-asr-v2/resolve/main/chibi-runtime/chibi-asr-v2-int8.gguf"
+  MODEL_PATH: "models/chibi/chibi-runtime/chibi-asr-v2-int8.gguf"
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Validate tag matches Cargo.toml version
+        id: version
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not find package version in Cargo.toml."
+          }
+
+          $version = $Matches[1]
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $escapedVersion = [regex]::Escape($version)
+            if ($tag -notmatch "^(?:v)?$escapedVersion(?:[-+][0-9A-Za-z.-]+)?$") {
+              throw "Tag '$tag' does not match Cargo.toml version '$version' or an allowed prerelease/build variant of it."
+            }
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $isPrerelease = ("${{ github.ref_type }}" -eq "tag") -and ($tag -match "^[^+]*-")
+          "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+  build:
+    name: Build unsigned Jima9Kun.exe
+    needs: validate
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-x86_64-pc-windows-msvc
+          save-if: false
+
+      # The speech model is embedded into the exe via include_bytes!, so it must exist at compile time.
+      - name: Download chibi-asr-v2 model
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path (Split-Path $env:MODEL_PATH) | Out-Null
+          curl.exe -L --retry 5 -o $env:MODEL_PATH $env:MODEL_URL
+          if ((Get-Item $env:MODEL_PATH).Length -lt 20MB) { throw "model download looks truncated" }
+
+      - name: Build unsigned exe
+        shell: pwsh
+        run: cargo build --locked --release --bin Jima9Kun
+
+      - name: Smoke check the binary starts
+        shell: pwsh
+        run: |
+          $p = Start-Process -PassThru -NoNewWindow `
+            -FilePath target\release\Jima9Kun.exe `
+            -ArgumentList '--no-open','--port','18321' `
+            -RedirectStandardOutput smoke.log -RedirectStandardError smoke.err
+          Start-Sleep -Seconds 10
+          $alive = -not $p.HasExited
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          Get-Content smoke.log, smoke.err -ErrorAction SilentlyContinue
+          if (-not $alive) { throw "Jima9Kun.exe exited during smoke test" }
+
+      - name: Upload unsigned exe
+        uses: actions/upload-artifact@v6
+        with:
+          name: unsigned-jima9kun
+          path: target/release/Jima9Kun.exe
+          if-no-files-found: error
+
+  sign:
+    name: Sign Jima9Kun.exe (Certum SimplySign)
+    needs: build
+    runs-on: windows-2025
+    environment: CodeSining
+    steps:
+      - name: Download unsigned exe
+        uses: actions/download-artifact@v7
+        with:
+          name: unsigned-jima9kun
+          path: unsigned
+
+      - name: Sign with Certum SimplySign
+        uses: Rumia-Channel/windows-certum-signin@main
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ vars.CERTUM_KEY_ID }}
+          signer: authenticode
+          files: |
+            unsigned\Jima9Kun.exe
+
+      - name: Upload signed exe
+        uses: actions/upload-artifact@v6
+        with:
+          name: signed-jima9kun
+          path: unsigned/Jima9Kun.exe
+          if-no-files-found: error
+
+  package:
+    name: Package signed exe
+    needs: [validate, sign]
+    runs-on: windows-2025
+    outputs:
+      asset: ${{ steps.pack.outputs.asset }}
+    steps:
+      - name: Download signed exe
+        uses: actions/download-artifact@v7
+        with:
+          name: signed-jima9kun
+          path: signed
+
+      - name: Zip for distribution
+        id: pack
+        shell: pwsh
+        run: |
+          $version = "${{ needs.validate.outputs.version }}"
+          $asset = "Jima9Kun_v${version}_windows-x64.zip"
+          Copy-Item signed\Jima9Kun.exe .\Jima9Kun.exe
+          Compress-Archive -Path .\Jima9Kun.exe -DestinationPath $asset -Force
+          "asset=$asset" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-asset
+          path: Jima9Kun_v*_windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [validate, package]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release asset
+        uses: actions/download-artifact@v7
+        with:
+          name: release-asset
+          path: release-assets
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        shell: pwsh
+        run: |
+          $repo = $env:REPOSITORY
+          $tag = $env:TAG_NAME
+          $assets = Get-ChildItem -Path "release-assets" -File | Sort-Object Name
+          if ($assets.Count -eq 0) {
+            throw "No release assets were downloaded."
+          }
+
+          $releaseArgs = @("--title", $tag, "--verify-tag", "--generate-notes")
+          if ($env:IS_PRERELEASE -eq "true") {
+            $releaseArgs += "--prerelease"
+          }
+
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $repo @releaseArgs
+          } elseif ($env:IS_PRERELEASE -eq "true") {
+            gh release edit $tag --repo $repo --prerelease
+          }
+          foreach ($asset in $assets) {
+            gh release upload $tag $asset.FullName --repo $repo --clobber
+          }
