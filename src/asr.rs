@@ -82,11 +82,12 @@ struct Engine<'a> {
     beam: usize,
     stream: Option<chibi_asr_v2::recognize::Stream<'a>>,
     audio: Vec<f32>,
+    words: Vec<String>,
 }
 
 impl<'a> Engine<'a> {
     fn new(model: Rc<Model<'a>>, beam: usize) -> Self {
-        Engine { model, beam, stream: None, audio: Vec::new() }
+        Engine { model, beam, stream: None, audio: Vec::new(), words: Vec::new() }
     }
 
     fn options(&self, words: &[String]) -> Options {
@@ -94,6 +95,7 @@ impl<'a> Engine<'a> {
     }
 
     fn begin(&mut self, words: &[String]) {
+        self.words = words.to_vec();
         let search = match self.model.search(Mode::Stream, &self.options(words), &nfkc) {
             Ok(s) => s,
             Err(e) => {
@@ -126,7 +128,7 @@ impl<'a> Engine<'a> {
             // recognize's memory grows quadratically with length and training saw at most 20 s
             fallback
         } else {
-            let options = Options { beam: Some(self.beam), fillers: Some(false), ..Options::default() };
+            let options = Options { beam: Some(self.beam), words: self.words.clone(), fillers: Some(false), ..Options::default() };
             match self.model.search(Mode::Full, &options, &nfkc) {
                 Ok(search) => match self.model.recognize(&self.audio, search, &|| 0.0, &mut |_, _| {}) {
                     Ok((tokens, _)) if !tokens.is_empty() => self.model.text(&tokens, Some(false)),
