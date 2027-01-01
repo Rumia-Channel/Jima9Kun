@@ -55,6 +55,7 @@ pub async fn serve(port: u16, shared: Shared) -> Result<()> {
         .route("/api/dict", get(get_dict))
         .route("/api/dict", post(post_dict))
         .route("/api/devices", get(get_devices))
+        .route("/license-chibi", get(license_chibi))
         .with_state(shared);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
@@ -99,6 +100,13 @@ async fn post_settings(State(shared): State<Shared>, Json(new): Json<Settings>) 
 
 async fn get_devices() -> Json<Vec<String>> {
     Json(crate::audio::input_device_names())
+}
+
+async fn license_chibi() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        include_str!("../vendor/CHIBI-LICENSE"),
+    )
 }
 
 async fn get_dict() -> impl IntoResponse {
