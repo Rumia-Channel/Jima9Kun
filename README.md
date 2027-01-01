@@ -24,7 +24,7 @@ hf download simulacra-inc/chibi-asr-v2 chibi-runtime/chibi-asr-v2-int8.gguf --lo
 ### 2. ビルド
 
 ```
-cargo build --release
+cargo run --release
 ```
 
 ### 3. 起動
@@ -32,6 +32,9 @@ cargo build --release
 ```
 target\release\Jima9Kun.exe
 ```
+
+設定はすべてコントロールページ (`http://localhost:8321/control`) で行える。マイク選択もそこで変えられる。
+再ビルドするときは先にアプリを終了させること (Windows は実行中の exe を上書きできない)。
 
 特定のマイクを使う場合:
 
@@ -119,7 +122,6 @@ src/server.rs  axum HTTP/SSE サーバー
 src/dict.rs    辞書パース・適用
 static/        オーバーレイ / コントロールページ (バイナリに埋め込み)
 vendor/chibi-asr-v2, vendor/chibi-core  認識エンジン (Apache-2.0)
-vendor/tinyasr 旧エンジン (参考用に残存、不使用)
 ```
 
 ### 開発者向け

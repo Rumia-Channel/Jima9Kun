@@ -18,7 +18,6 @@ dependencies = [
  "rubato",
  "serde",
  "serde_json",
- "tinyasr",
  "tokio",
  "tokio-stream",
 ]
@@ -1184,10 +1183,6 @@ dependencies = [
  "syn 3.0.14",
  "unicode-ident",
 ]
-
-[[package]]
-name = "tinyasr"
-version = "0.1.0"
 
 [[package]]
 name = "tokio"

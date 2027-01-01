@@ -2,6 +2,7 @@
 name = "Jima9Kun"
 version = "0.1.0"
 edition = "2024"
+default-run = "Jima9Kun"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -14,7 +15,6 @@ hound = "3.5.1"
 rubato = "5.2.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
-tinyasr = { path = "vendor/tinyasr" }
 chibi-core = { path = "vendor/chibi-core" }
 chibi-asr-v2 = { path = "vendor/chibi-asr-v2" }
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
