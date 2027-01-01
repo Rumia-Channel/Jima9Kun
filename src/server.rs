@@ -36,15 +36,10 @@ impl Shared {
     }
 
     fn send_settings(&self, s: &Settings) {
-        self.broadcast(
-            serde_json::json!({
-                "type": "settings",
-                "fontSize": s.font_size,
-                "maxLines": s.max_lines,
-                "clearSeconds": s.clear_seconds,
-            })
-            .to_string(),
-        );
+        // the whole object, snake_case keys: one canonical shape shared with GET/POST /api/settings
+        let mut v = serde_json::to_value(s).unwrap_or_default();
+        v["type"] = serde_json::json!("settings");
+        self.broadcast(v.to_string());
     }
 }
 

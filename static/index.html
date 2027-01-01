@@ -10,47 +10,86 @@
     opacity: 1; transition: opacity .5s;
   }
   #wrap.hidden { opacity: 0; }
+  body.align-left #wrap { align-items: flex-start; }
   .line {
-    color: #fff;
-    font-family: "UD Digi Kyokasho N-B", "UD Digi Kyokasho NP-B", "UD デジタル教科書体", "Yu Gothic", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Meiryo", sans-serif;
-    font-weight: 700;
+    color: var(--text, #fff);
+    font-family: var(--ff, "UD Digi Kyokasho N-B"), "UD Digi Kyokasho NP-B", "UD デジタル教科書体", "Yu Gothic", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Meiryo", sans-serif;
+    font-weight: var(--fw, 700);
     font-size: var(--fs, 34px);
     line-height: 1.4;
-    text-align: center;
+    text-align: var(--align, center);
     word-break: break-all;
+    border-radius: .22em;
+    padding: .02em .35em;
+    background: var(--boxbg, transparent);
     /* outline via layered shadows: text-stroke + calc() is flaky across engines */
     text-shadow:
-      0 0 .18em #000,
-      .06em .06em 0 #000, -.06em .06em 0 #000,
-      .06em -.06em 0 #000, -.06em -.06em 0 #000,
-      .06em 0 0 #000, -.06em 0 0 #000,
-      0 .06em 0 #000, 0 -.06em 0 #000,
-      0 .1em .25em rgba(0,0,0,.8);
+      0 0 .18em var(--ol, #000),
+      .06em .06em 0 var(--ol, #000), -.06em .06em 0 var(--ol, #000),
+      .06em -.06em 0 var(--ol, #000), -.06em -.06em 0 var(--ol, #000),
+      .06em 0 0 var(--ol, #000), -.06em 0 0 var(--ol, #000),
+      0 .06em 0 var(--ol, #000), 0 -.06em 0 var(--ol, #000);
   }
   .line.partial { opacity: .6; }
+  body.anim .line.committed { animation: rise .28s ease-out; }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(.35em); }
+    to { opacity: 1; transform: none; }
+  }
+  body.focus .line.committed.old {
+    font-size: calc(var(--fs, 34px) * .55);
+    opacity: .6;
+  }
 </style>
 <div id="wrap"></div>
 <script>
 "use strict";
 const wrap = document.getElementById("wrap");
-let settings = { fontSize: 34, maxLines: 3, clearSeconds: 8 };
+let settings = {
+  font_size: 34, max_lines: 3, clear_seconds: 8,
+  text_color: "#ffffff", outline_color: "#000000", box_color: "#000000", box_opacity: 0,
+  align: "center", weight: "bold", anim: true, focus_latest: false,
+};
 let lines = [];            // committed line elements, oldest first
 const live = document.createElement("div");
 live.className = "line partial";
 let clearTimer = null;
 
+function hexA(hex, pct) {
+  const h = hex.replace("#", "");
+  const f = h.length === 3 ? h.split("").map(c => c + c).join("") : h;
+  const n = parseInt(f, 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${pct / 100})`;
+}
+
 function applySettings() {
-  document.documentElement.style.setProperty("--fs", settings.fontSize + "px");
-  while (lines.length > settings.maxLines) lines.shift().remove();
+  const st = document.documentElement.style;
+  st.setProperty("--fs", settings.font_size + "px");
+  st.setProperty("--text", settings.text_color);
+  st.setProperty("--ol", settings.outline_color);
+  st.setProperty("--boxbg", settings.box_opacity > 0 ? hexA(settings.box_color, settings.box_opacity) : "transparent");
+  st.setProperty("--align", settings.align);
+  st.setProperty("--fw", settings.weight === "regular" ? 400 : 700);
+  st.setProperty("--ff", settings.weight === "regular" ? '"UD Digi Kyokasho N-R"' : '"UD Digi Kyokasho N-B"');
+  document.body.classList.toggle("align-left", settings.align === "left");
+  document.body.classList.toggle("anim", settings.anim);
+  document.body.classList.toggle("focus", settings.focus_latest);
+  while (lines.length > settings.max_lines) lines.shift().remove();
+  markOld();
   poke();
+}
+
+// in focus mode every committed line but the newest shrinks
+function markOld() {
+  lines.forEach((el, i) => el.classList.toggle("old", i < lines.length - 1));
 }
 
 // activity: show text, (re)arm the auto-clear timer
 function poke() {
   wrap.classList.remove("hidden");
   if (clearTimer) clearTimeout(clearTimer);
-  if (settings.clearSeconds > 0) {
-    clearTimer = setTimeout(clearAll, settings.clearSeconds * 1000);
+  if (settings.clear_seconds > 0) {
+    clearTimer = setTimeout(clearAll, settings.clear_seconds * 1000);
   }
 }
 
@@ -65,11 +104,12 @@ function clearAll() {
 function commit(text) {
   if (!text.trim()) return;
   const el = document.createElement("div");
-  el.className = "line";
+  el.className = "line committed";
   el.textContent = text;
   if (live.parentNode === wrap) wrap.insertBefore(el, live); else wrap.appendChild(el);
   lines.push(el);
-  while (lines.length > settings.maxLines) lines.shift().remove();
+  while (lines.length > settings.max_lines) lines.shift().remove();
+  markOld();
   live.textContent = "";
   poke();
 }
@@ -89,14 +129,15 @@ function onMessage(ev) {
   if (m.type === "commit") commit(m.text);
   else if (m.type === "partial") partial(m.text);
   else if (m.type === "settings") {
-    settings = { fontSize: m.fontSize, maxLines: m.maxLines, clearSeconds: m.clearSeconds };
+    delete m.type;
+    settings = { ...settings, ...m };
     applySettings();
   }
 }
 
 // initial settings, then live updates over SSE
 fetch("/api/settings").then(r => r.json()).then(s => {
-  settings = { fontSize: s.font_size, maxLines: s.max_lines, clearSeconds: s.clear_seconds };
+  settings = { ...settings, ...s };
   applySettings();
 }).catch(() => {});
 

@@ -19,11 +19,19 @@
   fieldset { border: 1px solid #333; border-radius: 8px; margin-bottom: 20px; padding: 14px 18px; }
   legend { padding: 0 6px; font-size: 14px; color: #aaa; }
   .row { display: flex; align-items: center; gap: 14px; margin: 12px 0; }
-  .row label { width: 170px; font-size: 14px; }
+  .row label { width: 170px; font-size: 14px; flex: none; }
   input[type=range] { flex: 1; }
   input[type=number] {
     width: 64px; background: #111; color: #fff; border: 1px solid #444;
     border-radius: 4px; padding: 4px 6px; font-size: 14px;
+  }
+  input[type=color] {
+    width: 48px; height: 28px; background: #111; border: 1px solid #444;
+    border-radius: 4px; padding: 1px 2px;
+  }
+  select {
+    background: #111; color: #fff; border: 1px solid #444;
+    border-radius: 4px; padding: 4px 8px; font-size: 14px;
   }
   textarea {
     width: 100%; box-sizing: border-box; height: 180px;
@@ -56,26 +64,56 @@
   <div class="row">
     <label>文字サイズ (px)</label>
     <input type="range" id="fontSizeR" min="12" max="96" step="1">
-    <input type="number" id="fontSize" min="8" max="200">
+    <input type="number" id="font_size" min="8" max="200">
   </div>
   <div class="row">
     <label>表示する文の数</label>
     <input type="range" id="maxLinesR" min="1" max="8" step="1">
-    <input type="number" id="maxLines" min="1" max="20">
+    <input type="number" id="max_lines" min="1" max="20">
   </div>
   <div class="row">
     <label>字幕が消えるまでの秒数</label>
     <input type="range" id="clearSecondsR" min="0" max="30" step="0.5">
-    <input type="number" id="clearSeconds" min="0" max="600" step="0.5">
+    <input type="number" id="clear_seconds" min="0" max="600" step="0.5">
   </div>
-  <div class="hint">秒数 0 = 自動で消えない。タイマーは発話があるたびリセットされる。</div>
+  <div class="row">
+    <label>文字の色</label>
+    <input type="color" id="text_color">
+    <label style="width:auto">縁取りの色</label>
+    <input type="color" id="outline_color">
+  </div>
+  <div class="row">
+    <label>背景ボックスの色</label>
+    <input type="color" id="box_color">
+    <input type="range" id="boxOpacityR" min="0" max="100" step="5">
+    <input type="number" id="box_opacity" min="0" max="100" step="5">
+    <span class="hint">% (0 = なし)</span>
+  </div>
+  <div class="row">
+    <label>配置</label>
+    <select id="align">
+      <option value="center">中央揃え</option>
+      <option value="left">左寄せ</option>
+    </select>
+    <label style="width:auto">フォント太さ</label>
+    <select id="weight">
+      <option value="bold">太め (N-B)</option>
+      <option value="regular">標準 (N-R)</option>
+    </select>
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="anim"> 表示アニメーション</label>
+    <label><input type="checkbox" id="focus_latest"> 最新行だけ大きく</label>
+  </div>
+  <div class="hint">秒数 0 = 自動で消えない。タイマーは発話があるたびリセットされる。
+「最新行だけ大きく」は古い行を縮小・減光する。</div>
 </fieldset>
 
 <fieldset>
   <legend>辞書 (dict.txt)</legend>
-  <div class="hint">1行1エントリ。語句だけの行 = ホットワード (その語が認識されやすくなる)。
+  <div class="hint">1行1エントリ。語句だけの行 = 登録単語 (その表記が優先される)。
 「誤=>正」の行 = 置換ルール (表示前に確実に直したい誤変換用)。# で始まる行はコメント。</div>
-  <textarea id="dict" spellcheck="false" placeholder="原神&#10;モンスターハンターワイルズ&#10;げんしん=>原神"></textarea>
+  <textarea id="dict" spellcheck="false" placeholder="もちキング&#10;モンスターハンターワイルズ&#10;バルファジル=>ヴァルファジル"></textarea>
   <div style="margin-top:10px">
     <button id="saveDict">辞書を保存</button><span id="saved"></span>
   </div>
@@ -90,25 +128,27 @@
 "use strict";
 document.getElementById("obsurl").textContent = location.origin + "/";
 
-const ids = ["fontSize", "maxLines", "clearSeconds"];
-const num = {}, rng = {};
-for (const id of ids) {
-  num[id] = document.getElementById(id);
-  rng[id] = document.getElementById(id + "R");
-}
+const SLIDERS = { font_size: "fontSizeR", max_lines: "maxLinesR", clear_seconds: "clearSecondsR", box_opacity: "boxOpacityR" };
+const NUMERIC = ["font_size", "max_lines", "clear_seconds", "box_opacity"];
+const FIELDS = [...NUMERIC, "text_color", "outline_color", "box_color", "align", "weight", "anim", "focus_latest"];
+const el = {};
+for (const id of FIELDS) el[id] = document.getElementById(id);
 
 function readSettings() {
-  return {
-    font_size: Number(num.fontSize.value),
-    max_lines: Number(num.maxLines.value),
-    clear_seconds: Number(num.clearSeconds.value),
-  };
+  const s = {};
+  for (const id of NUMERIC) s[id] = Number(el[id].value);
+  for (const id of ["text_color", "outline_color", "box_color", "align", "weight"]) s[id] = el[id].value;
+  for (const id of ["anim", "focus_latest"]) s[id] = el[id].checked;
+  return s;
 }
 
 function showSettings(s) {
-  num.fontSize.value = rng.fontSizeR.value = s.font_size;
-  num.maxLines.value = rng.maxLinesR.value = s.max_lines;
-  num.clearSeconds.value = rng.clearSecondsR.value = s.clear_seconds;
+  for (const id of FIELDS) {
+    if (s[id] === undefined) continue;
+    if (el[id].type === "checkbox") el[id].checked = !!s[id];
+    else el[id].value = s[id];
+    if (SLIDERS[id]) document.getElementById(SLIDERS[id]).value = s[id];
+  }
 }
 
 let postTimer = null;
@@ -123,9 +163,17 @@ function postSettings() {
   }, 150);
 }
 
-for (const id of ids) {
-  num[id].addEventListener("input", () => { rng[id].value = num[id].value; postSettings(); });
-  rng[id].addEventListener("input", () => { num[id].value = rng[id].value; postSettings(); });
+for (const id of FIELDS) {
+  el[id].addEventListener("input", () => {
+    if (SLIDERS[id]) document.getElementById(SLIDERS[id]).value = el[id].value;
+    postSettings();
+  });
+}
+for (const [id, rid] of Object.entries(SLIDERS)) {
+  document.getElementById(rid).addEventListener("input", ev => {
+    el[id].value = ev.target.value;
+    postSettings();
+  });
 }
 
 fetch("/api/settings").then(r => r.json()).then(showSettings);
@@ -133,9 +181,9 @@ fetch("/api/dict").then(r => r.text()).then(t => { document.getElementById("dict
 
 document.getElementById("saveDict").addEventListener("click", async () => {
   const res = await fetch("/api/dict", { method: "POST", body: document.getElementById("dict").value });
-  const el = document.getElementById("saved");
-  el.textContent = res.ok ? "保存しました (次の認識から適用)" : "保存に失敗しました";
-  setTimeout(() => { el.textContent = ""; }, 3000);
+  const el2 = document.getElementById("saved");
+  el2.textContent = res.ok ? "保存しました (次の発話から適用)" : "保存に失敗しました";
+  setTimeout(() => { el2.textContent = ""; }, 3000);
 });
 
 // live preview: same stream the overlay gets
