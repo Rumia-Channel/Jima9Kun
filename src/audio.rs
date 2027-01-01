@@ -39,9 +39,12 @@ pub fn supervise(initial: Option<&str>) -> Result<(Receiver<AudioMsg>, Sender<Ca
     std::thread::spawn(move || {
         let mut current = first;
         let mut device_match = initial_owned;
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                CaptureCmd::Switch(name) => {
+        let mut last_errors = 0usize;
+        let mut last_rebuild = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        loop {
+            // poll for commands while watching the stream's health once per tick
+            match cmd_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(CaptureCmd::Switch(name)) => {
                     let want = if name.is_empty() { None } else { Some(name) };
                     if want == device_match {
                         continue;
@@ -52,9 +55,32 @@ pub fn supervise(initial: Option<&str>) -> Result<(Receiver<AudioMsg>, Sender<Ca
                             drop(current.stream); // stop the old capture only after the new one plays
                             audio_tx.send(AudioMsg::Rate(new.rate)).ok();
                             current = new;
+                            last_errors = 0;
                         }
                         Err(e) => eprintln!("device switch failed: {e:#}"),
                     }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            // watchdog: pro audio interfaces flip their hardware clock when another app grabs
+            // them at a different rate, which leaves this client in permanent discontinuity.
+            // Reopening renegotiates the rate and heals it; throttle to one rebuild per 10 s.
+            let errors = current.errors.load(std::sync::atomic::Ordering::Relaxed);
+            let delta = errors.saturating_sub(last_errors);
+            last_errors = errors;
+            if delta >= 10 && last_rebuild.elapsed() >= std::time::Duration::from_secs(10) {
+                eprintln!("input stream unstable ({delta} errors in 2s) - restarting capture");
+                last_rebuild = std::time::Instant::now();
+                match open_stream(device_match.as_deref(), audio_tx.clone()) {
+                    Ok(new) => {
+                        drop(current.stream);
+                        audio_tx.send(AudioMsg::Rate(new.rate)).ok();
+                        current = new;
+                        last_errors = 0;
+                    }
+                    Err(e) => eprintln!("capture restart failed: {e:#}"),
                 }
             }
         }
@@ -65,6 +91,23 @@ pub fn supervise(initial: Option<&str>) -> Result<(Receiver<AudioMsg>, Sender<Ca
 struct Live {
     stream: cpal::Stream,
     rate: u32,
+    errors: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Error callback factory: a single buffer glitch right after stream start is a known
+/// WASAPI/pro-audio-device artifact and harmless. Repetition means audio is genuinely
+/// being dropped, so those stay loud. Type inference: cpal's error type is unnamed here
+/// and unified at the three use sites below.
+fn stream_error_logger(count: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> impl FnMut(cpal::Error) + Clone + Send + 'static {
+    move |e: cpal::Error| {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // stay quiet during a spam storm; the supervisor's watchdog reports and rebuilds
+        if n == 0 {
+            eprintln!("input stream: {e} (one glitch right after startup is harmless on some devices)");
+        } else if n < 3 || n % 100 == 0 {
+            eprintln!("input stream error ({}x): {e}", n + 1);
+        }
+    }
 }
 
 fn open_stream(device_match: Option<&str>, tx: Sender<AudioMsg>) -> Result<Live> {
@@ -84,13 +127,23 @@ fn open_stream(device_match: Option<&str>, tx: Sender<AudioMsg>) -> Result<Live>
     let config = device.default_input_config().context("input config")?;
     let rate = config.sample_rate();
     let channels = config.channels() as usize;
-    println!("input device: {name} ({rate} Hz, {channels} ch, {:?})", config.sample_format());
+    // WASAPI shared capture often picks a tiny device buffer (a few ms); every scheduling
+    // jitter then overruns and audio is dropped continuously. 100 ms of slack is irrelevant
+    // latency for subtitles but absorbs any realistic scheduling delay.
+    let buffer = (rate / 10).max(2048);
+    let stream_config = cpal::StreamConfig {
+        channels: config.channels(),
+        sample_rate: config.sample_rate(),
+        buffer_size: cpal::BufferSize::Fixed(buffer),
+    };
+    println!("input device: {name} ({rate} Hz, {channels} ch, {:?}, buffer {buffer})", config.sample_format());
 
+    let errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => {
             let tx = tx.clone();
             device.build_input_stream(
-                config.config(),
+                stream_config.clone(),
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     let mono: Vec<f32> = if channels <= 1 {
                         data.to_vec()
@@ -99,14 +152,14 @@ fn open_stream(device_match: Option<&str>, tx: Sender<AudioMsg>) -> Result<Live>
                     };
                     let _ = tx.send(AudioMsg::Samples(mono));
                 },
-                |e| eprintln!("input stream error: {e}"),
+                stream_error_logger(errors.clone()),
                 None,
             )?
         }
         cpal::SampleFormat::I16 => {
             let tx = tx.clone();
             device.build_input_stream(
-                config.config(),
+                stream_config.clone(),
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     let mono: Vec<f32> = data
                         .chunks_exact(channels.max(1))
@@ -114,14 +167,14 @@ fn open_stream(device_match: Option<&str>, tx: Sender<AudioMsg>) -> Result<Live>
                         .collect();
                     let _ = tx.send(AudioMsg::Samples(mono));
                 },
-                |e| eprintln!("input stream error: {e}"),
+                stream_error_logger(errors.clone()),
                 None,
             )?
         }
         cpal::SampleFormat::U16 => {
             let tx = tx.clone();
             device.build_input_stream(
-                config.config(),
+                stream_config.clone(),
                 move |data: &[u16], _: &cpal::InputCallbackInfo| {
                     let mono: Vec<f32> = data
                         .chunks_exact(channels.max(1))
@@ -131,14 +184,14 @@ fn open_stream(device_match: Option<&str>, tx: Sender<AudioMsg>) -> Result<Live>
                         .collect();
                     let _ = tx.send(AudioMsg::Samples(mono));
                 },
-                |e| eprintln!("input stream error: {e}"),
+                stream_error_logger(errors.clone()),
                 None,
             )?
         }
         other => bail!("unsupported input sample format {other:?}"),
     };
     stream.play()?;
-    Ok(Live { stream, rate })
+    Ok(Live { stream, rate, errors })
 }
 
 /// Test input: stream a WAV file as pseudo-live mono chunks at its own rate,
