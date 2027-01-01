@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "jima9kun", about = "OBS browser-source subtitles powered by tinyasr")]
+#[command(name = "jima9kun", about = "OBS browser-source subtitles powered by chibi-asr-v2")]
 struct Cli {
     /// HTTP port for the overlay (/), control page (/control) and SSE events
     #[arg(long, default_value_t = 8321)]
@@ -25,29 +25,21 @@ struct Cli {
     #[arg(long)]
     list_devices: bool,
 
-    /// Language code of the model (see startup log for the list)
-    #[arg(long, default_value = "ja")]
-    lang: String,
+    /// Beam width of the search; 1 is greedy (less accurate, never hallucinates on noise)
+    #[arg(long, default_value_t = 8)]
+    beam: usize,
 
-    /// Recognition threads
-    #[arg(long, default_value_t = 4)]
-    threads: usize,
-
-    /// Directory with ja.tzf(.gz) and silero_vad.onnx(.gz)
-    #[arg(long, default_value = "models")]
-    model_dir: PathBuf,
+    /// chibi-asr-v2 GGUF file
+    #[arg(long, default_value = "models/chibi/chibi-runtime/chibi-asr-v2-int8.gguf")]
+    model: PathBuf,
 
     /// Read this WAV instead of the microphone (test input)
     #[arg(long)]
     file: Option<PathBuf>,
 
-    /// Record the recognizer's 16 kHz input to this WAV (diagnostics)
+    /// Record the recognizer's 16 kHz input to this raw PCM (diagnostics)
     #[arg(long)]
     record: Option<PathBuf>,
-
-    /// Noise gate open threshold (input RMS, e.g. 0.008); 0 disables the gate
-    #[arg(long)]
-    gate: Option<f32>,
 }
 
 fn main() -> Result<()> {
@@ -60,15 +52,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let asr_path = inflate_if_needed(&cli.model_dir, format!("{}.tzf", cli.lang).as_str())?;
-    let vad_path = inflate_if_needed(&cli.model_dir, "silero_vad.onnx")?;
-
-    println!("loading models…");
-    let mut models = tinyasr::Models::load_file(&asr_path, &vad_path)
-        .map_err(|e| anyhow::anyhow!("model load: {e}"))?;
-    models.set_threads(cli.threads);
-    let langs = models.langs().join(", ");
-    println!("model languages: {langs}");
+    if !cli.model.exists() {
+        bail!(
+            "{} not found. Download with:\n  hf download simulacra-inc/chibi-asr-v2 chibi-runtime/chibi-asr-v2-int8.gguf --local-dir models/chibi",
+            cli.model.display()
+        );
+    }
 
     let settings = settings::Settings::load();
     let dict = dict::Dict::load_or_default();
@@ -92,10 +81,11 @@ fn main() -> Result<()> {
 
     {
         let shared = shared.clone();
-        let lang = cli.lang.clone();
+        let model = cli.model.clone();
+        let beam = cli.beam;
         let record = cli.record.clone();
         std::thread::spawn(move || {
-            if let Err(e) = asr::run(models, &lang, audio_rx, src_rate, shared, record, cli.gate) {
+            if let Err(e) = asr::run(&model, beam, audio_rx, src_rate, shared, record) {
                 eprintln!("asr thread died: {e}");
                 std::process::exit(1);
             }
@@ -108,26 +98,4 @@ fn main() -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(server::serve(cli.port, shared))
-}
-
-/// Inflate `dir/<name>.gz` to `dir/<name>` when only the gz exists; returns the plain file's path.
-fn inflate_if_needed(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
-    let plain = dir.join(name);
-    if plain.exists() {
-        return Ok(plain);
-    }
-    let gz = dir.join(format!("{name}.gz"));
-    if !gz.exists() {
-        bail!(
-            "{} not found (neither {} nor {}.gz). Download with:\n  hf download TelegramMessenger/TinyASR models/{name}.gz models/silero_vad.onnx.gz --local-dir models",
-            plain.display(),
-            plain.display(),
-            plain.display()
-        );
-    }
-    println!("inflating {}…", gz.display());
-    let mut input = flate2::read::GzDecoder::new(std::fs::File::open(&gz)?);
-    let mut output = std::fs::File::create(&plain)?;
-    std::io::copy(&mut input, &mut output)?;
-    Ok(plain)
 }

@@ -1,0 +1,12 @@
+[package]
+name = "chibi-asr-v2"
+description = "chibi-asr-v2 (a streaming Zipformer2 transducer)"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+chibi-core = { path = "../chibi-core" }
+serde_json = "1"

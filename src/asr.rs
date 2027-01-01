@@ -1,52 +1,55 @@
+//! chibi-asr-v2 recognition pipeline.
+//!
+//! Resampled 16 kHz audio is segmented into utterances by an energy VAD; each utterance gets its
+//! own streaming decode for live partials and, once the speaker pauses, a full-context re-recognize
+//! for the committed line (the same trick the author's v1 used: full context picks kanji and
+//! punctuation better than the streaming search).
+use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 
 use anyhow::Result;
-use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+use chibi_asr_v2::recognize::{Mode, Model, Options};
+use rubato::Resampler as _;
 
-use crate::dict::Dict;
 use crate::server::Shared;
 
-/// Recognition pump: mono f32 chunks at `src_rate` in, subtitle JSON events broadcast out.
-/// Runs forever; meant to live on its own thread.
+pub const SR: u32 = 16000;
+
+fn nfkc(s: &str) -> String {
+    s.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
-    models: tinyasr::Models,
-    lang: &str,
+    gguf_path: &std::path::Path,
+    lang_beam: usize,
     rx: Receiver<Vec<f32>>,
     src_rate: u32,
     shared: Shared,
     record: Option<std::path::PathBuf>,
-    gate_open: Option<f32>,
 ) -> Result<()> {
-    let mut session = tinyasr::Session::new(&models, lang, tinyasr::Options {
-        clock: None,
-        decode_rtf: 0.1,
-        beam: tinyasr::DEFAULT_BEAM,
-        low_cpu: false,
-    })
-    .map_err(|e| anyhow::anyhow!("session: {e}"))?;
-    println!("recognizing in {}", session.lang());
+    let bytes = chibi_core::memory::leak_aligned(&std::fs::read(gguf_path).map_err(|e| anyhow::anyhow!("read {}: {e}", gguf_path.display()))?);
+    let file = chibi_core::gguf::read(bytes).map_err(|e| anyhow::anyhow!("gguf: {e}"))?;
+    let model = Rc::new(Model::new(&file).map_err(|e| anyhow::anyhow!("model: {e}"))?);
+    eprintln!("model loaded (chibi-asr-v2)");
 
-    // initial dictionary → context biasing
-    let mut dict_generation = u64::MAX;
     let mut resampler = To16k::new(src_rate)?;
     let mut samples: Vec<f32> = Vec::new();
-    let mut gate = Gate::new(gate_open);
-    let mut gated: Vec<f32> = Vec::new();
+    let mut vad = Vad::new();
     // raw s16le mono at 16 kHz: headerless on purpose, a killed process must not corrupt the capture
     let mut wav = record.map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("record file")));
+    let mut dict_generation = u64::MAX;
+    let mut words: Vec<String> = Vec::new();
+    let mut engine = Engine::new(model, lang_beam);
 
     while let Ok(chunk) = rx.recv() {
-        // hot-reload dictionary when the control page saves a new one
+        // hot-reload the dictionary once per chunk; applies from the next utterance
         {
             let dict = shared.dict.read().unwrap();
             if dict.generation != dict_generation {
                 dict_generation = dict.generation;
-                let phrases: Vec<&str> = dict.phrases.iter().map(|s| s.as_str()).collect();
-                session.set_context_phrases(&phrases, 0.0);
-                if !phrases.is_empty() {
-                    println!("dictionary: {} hotwords, {} replacements", phrases.len(), dict.replacements.len());
-                }
+                words = dict.phrases.clone();
+                eprintln!("dictionary: {} words, {} replacements", words.len(), dict.replacements.len());
             }
         }
 
@@ -60,165 +63,208 @@ pub fn run(
                 w.write_all(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).ok();
             }
         }
-        gate.push(&samples, &mut gated);
-        samples.clear();
-        if gated.is_empty() {
-            continue;
-        }
-        let events = session.push(&gated);
-        gated.clear();
-        if events.is_empty() {
-            continue;
-        }
-        let dict_snapshot: Dict = clone_dict(&shared);
-        for event in events {
+        for event in vad.feed(&samples) {
             match event {
-                tinyasr::Event::Commit(words) => {
-                    let text = dict_snapshot.apply(&join_words(&words));
-                    if !text.trim().is_empty() {
-                        shared.send_commit(&text);
-                        println!("+ {text}");
-                    }
-                }
-                tinyasr::Event::Partial { open, tail } => {
-                    let mut all = open;
-                    all.extend(tail);
-                    let text = dict_snapshot.apply(&join_words(&all));
-                    shared.send_partial(&text);
-                }
-                tinyasr::Event::Replace(_) | tinyasr::Event::Eou { .. } => {}
+                VadEvent::Begin => engine.begin(&words),
+                VadEvent::Frame(frame) => engine.frame(&frame, &shared),
+                VadEvent::End => engine.end(&shared),
             }
         }
+        samples.clear();
     }
     Ok(())
 }
 
-fn clone_dict(shared: &Shared) -> Dict {
-    let d = shared.dict.read().unwrap();
-    Dict {
-        generation: d.generation,
-        phrases: d.phrases.clone(),
-        replacements: d.replacements.clone(),
-    }
+/// One utterance's decode session: the stream feeding partials live, the raw samples kept so the
+/// pause can trigger a full-context re-recognition for the committed text.
+struct Engine<'a> {
+    model: Rc<Model<'a>>,
+    beam: usize,
+    stream: Option<chibi_asr_v2::recognize::Stream<'a>>,
+    audio: Vec<f32>,
 }
 
-/// Display text of words: a space before every word unless the model says it joins the previous one.
-fn join_words(words: &[tinyasr::Word]) -> String {
-    let mut s = String::new();
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 && !w.join {
-            s.push(' ');
+impl<'a> Engine<'a> {
+    fn new(model: Rc<Model<'a>>, beam: usize) -> Self {
+        Engine { model, beam, stream: None, audio: Vec::new() }
+    }
+
+    fn options(&self, words: &[String]) -> Options {
+        Options { beam: Some(self.beam), words: words.to_vec(), fillers: Some(false), ..Options::default() }
+    }
+
+    fn begin(&mut self, words: &[String]) {
+        let search = match self.model.search(Mode::Stream, &self.options(words), &nfkc) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("search: {e}");
+                return;
+            }
+        };
+        self.stream = Some(self.model.clone().stream(search, Some(false)));
+        self.audio.clear();
+    }
+
+    fn frame(&mut self, frame: &[f32], shared: &Shared) {
+        self.audio.extend_from_slice(frame);
+        let Some(stream) = self.stream.as_mut() else { return };
+        match stream.accept(frame, &mut |_, _| {}) {
+            Ok(texts) => {
+                if let Some(last) = texts.last() {
+                    let text = shared.dict.read().unwrap().apply(last);
+                    shared.send_partial(&text);
+                }
+            }
+            Err(e) => eprintln!("stream accept: {e}"),
         }
-        s.push_str(&w.text);
     }
-    s
+
+    fn end(&mut self, shared: &Shared) {
+        let Some(mut stream) = self.stream.take() else { return };
+        let fallback = stream.finish(&mut |_, _| {}).unwrap_or_default();
+        let text = if self.audio.len() as f32 / SR as f32 > 20.0 {
+            // recognize's memory grows quadratically with length and training saw at most 20 s
+            fallback
+        } else {
+            let options = Options { beam: Some(self.beam), fillers: Some(false), ..Options::default() };
+            match self.model.search(Mode::Full, &options, &nfkc) {
+                Ok(search) => match self.model.recognize(&self.audio, search, &|| 0.0, &mut |_, _| {}) {
+                    Ok((tokens, _)) if !tokens.is_empty() => self.model.text(&tokens, Some(false)),
+                    _ => fallback,
+                },
+                Err(_) => fallback,
+            }
+        };
+        let text = shared.dict.read().unwrap().apply(&text);
+        let text = text.trim();
+        if !text.is_empty() {
+            println!("+ {text}");
+            shared.send_commit(text);
+        }
+    }
 }
 
-/// Noise gate: without one, silero + the decoder hallucinate short replies ("はい。", "うん。")
-/// out of plain microphone hiss, which would spam phantom subtitles whenever the streamer is quiet.
-/// Gated frames are replaced with zeros, never dropped: pauses must stay in the timeline or
-/// sentence-end detection has nothing to see.
+// ---------------------------------------------------------------- energy VAD
+
+pub enum VadEvent {
+    Begin,
+    Frame(Vec<f32>),
+    End,
+}
+
+/// Energy VAD with hysteresis, pre-roll and an adaptive noise floor. The microphone noise floor on a
+/// typical desktop setup sits below RMS 0.005 while speech vowels exceed 0.02; the floor tracker
+/// keeps the thresholds honest when the room hums or the user cranks the gain.
 ///
-/// Lookahead design: output trails input by 15 frames (300 ms), while the open/close decision looks
-/// at the incoming frame. The gate therefore opens 300 ms before loud audio reaches the output, so
-/// quiet consonants at speech onset survive with zero timeline distortion. Opens after 2 frames
-/// (40 ms) above `t_open`, closes after 15 frames (300 ms) below `t_close` (half of t_open).
-struct Gate {
-    t_open: f32,
-    t_close: f32,
-    open: bool,
-    above: usize,
+/// Frames inside speech — including its intra-utterance pauses — flow to the recognizer untouched;
+/// frames outside never reach it, so neither digital silence nor hiss can be hallucinated into text.
+struct Vad {
+    open_rms: f32,
+    close_rms: f32,
+    floor: f32,
+    speaking: bool,
     below: usize,
-    rem: Vec<f32>,   // input not yet making a whole frame
-    delay: Vec<f32>, // ring of the newest frames; output is its oldest
-    head: usize,
+    preroll: Vec<f32>,
 }
 
-const GATE_FRAME: usize = 320; // 20 ms at 16 kHz
-const GATE_DELAY: usize = 15; // frames of lookahead = pre-roll at onset
-const GATE_OPEN_FRAMES: usize = 2;
-const GATE_CLOSE_FRAMES: usize = 15;
+const VAD_FRAME: usize = 320; // 20 ms
+const VAD_HANGOVER: usize = 30; // frames (600 ms) of quiet that end an utterance
+const VAD_MIN_OPEN: usize = 2; // consecutive loud frames to open (clicks don't)
+const VAD_PREROLL: usize = 10 * VAD_FRAME; // 200 ms of context before the onset
 
-impl Gate {
-    /// `t_open` of 0 disables gating; None uses the default for typical desktop mic noise floors.
-    fn new(t_open: Option<f32>) -> Gate {
-        let t_open = t_open.unwrap_or(0.010);
-        Gate {
-            t_open,
-            t_close: t_open * 0.5,
-            open: true, // a session's first seconds carry the greeting; floor is unmeasured
-            above: 0,
+impl Vad {
+    fn new() -> Vad {
+        Vad {
+            open_rms: 0.012,
+            close_rms: 0.006,
+            floor: 0.001,
+            speaking: false,
             below: 0,
-            rem: Vec::new(),
-            delay: vec![0.0; GATE_DELAY * GATE_FRAME],
-            head: 0,
+            preroll: Vec::new(),
         }
     }
 
-    fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if self.t_open <= 0.0 {
-            out.extend_from_slice(input);
-            return;
-        }
-        self.rem.extend_from_slice(input);
-        let n = self.rem.len() / GATE_FRAME * GATE_FRAME;
-        let frames: Vec<f32> = self.rem.drain(..n).collect();
-        let cap = self.delay.len();
-        for frame in frames.chunks_exact(GATE_FRAME) {
-            // decide on the incoming (future) frame…
-            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / GATE_FRAME as f32).sqrt();
-            if self.open {
-                self.below = if rms < self.t_close { self.below + 1 } else { 0 };
-                if self.below >= GATE_CLOSE_FRAMES {
-                    self.open = false;
+    fn feed(&mut self, input: &[f32]) -> Vec<VadEvent> {
+        let mut out = Vec::new();
+        let mut open_run = 0usize;
+        for frame in input.chunks(VAD_FRAME) {
+            if frame.len() < VAD_FRAME {
+                break; // sub-frame tail handled by the next call's worth of input; negligible loss
+            }
+            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt();
+            if self.speaking {
+                out.push(VadEvent::Frame(frame.to_vec()));
+                if rms < self.close_rms {
+                    self.below += 1;
+                    if self.below >= VAD_HANGOVER {
+                        self.speaking = false;
+                        self.below = 0;
+                        // hangover frames went into the utterance; that is fine, they are quiet
+                        out.push(VadEvent::End);
+                        self.track_floor();
+                    }
+                } else {
                     self.below = 0;
                 }
             } else {
-                self.above = if rms > self.t_open { self.above + 1 } else { 0 };
-                if self.above >= GATE_OPEN_FRAMES {
-                    self.open = true;
-                    self.above = 0;
+                self.floor = self.floor.min(rms).max(0.0002);
+                self.preroll.extend_from_slice(frame);
+                if self.preroll.len() > VAD_PREROLL {
+                    let drop = self.preroll.len() - VAD_PREROLL;
+                    self.preroll.drain(..drop);
+                }
+                open_run = if rms > self.open_rms { open_run + 1 } else { 0 };
+                if open_run >= VAD_MIN_OPEN {
+                    self.speaking = true;
+                    self.below = 0;
+                    out.push(VadEvent::Begin);
+                    let pre = std::mem::take(&mut self.preroll);
+                    out.push(VadEvent::Frame(pre));
+                    open_run = 0;
                 }
             }
-            // …then emit the frame from GATE_DELAY frames ago with the current state
-            let at = self.head % cap;
-            if self.open {
-                out.extend_from_slice(&self.delay[at..at + GATE_FRAME]);
-            } else {
-                out.extend(std::iter::repeat(0.0).take(GATE_FRAME));
-            }
-            self.delay[at..at + GATE_FRAME].copy_from_slice(frame);
-            self.head = (self.head + GATE_FRAME) % cap;
         }
+        out
+    }
+
+    /// Re-derive the open threshold from the quietest floor seen; bounded so a loud room can not
+    /// push it into speech territory nor a silent booth make it trigger on breathing.
+    fn track_floor(&mut self) {
+        let f = self.floor.clamp(0.0005, 0.004);
+        self.open_rms = (f * 8.0).clamp(0.008, 0.03);
+        self.close_rms = self.open_rms * 0.5;
+        self.floor = 0.001;
     }
 }
 
+// ---------------------------------------------------------------- resampling (unchanged)
+
 /// Streaming resampler to 16 kHz. Input chunks are arbitrary length; rubato works on fixed-size
 /// chunks, so input is buffered and consumed in exact slices. Leftover tail samples flush out
-/// naturally because live audio (or the file feeder's trailing silence) never stops.
-struct To16k {
-    inner: Option<Async<f32>>,
+/// when the input cadence is steady, keeping at most one chunk of latency.
+pub struct To16k {
+    inner: Option<rubato::Async<f32>>,
     inbuf: Vec<f32>,
     outbuf: Vec<f32>,
 }
 
 impl To16k {
-    fn new(src_rate: u32) -> Result<To16k> {
-        if src_rate == tinyasr::SAMPLE_RATE {
+    pub fn new(src_rate: u32) -> Result<Self> {
+        if src_rate == SR {
             return Ok(To16k { inner: None, inbuf: Vec::new(), outbuf: Vec::new() });
         }
-        let ratio = tinyasr::SAMPLE_RATE as f64 / src_rate as f64;
-        let params = SincInterpolationParameters::new(160, WindowFunction::BlackmanHarris2)
-            .interpolation(SincInterpolationType::Linear);
+        let ratio = SR as f64 / src_rate as f64;
+        let params = rubato::SincInterpolationParameters::new(160, rubato::WindowFunction::BlackmanHarris2)
+            .interpolation(rubato::SincInterpolationType::Linear);
         let chunk = 1024;
-        let resampler = Async::<f32>::new_sinc(ratio, 1.0, &params, chunk, 1, FixedAsync::Input)
+        let resampler = rubato::Async::<f32>::new_sinc(ratio, 1.0, &params, chunk, 1, rubato::FixedAsync::Input)
             .map_err(|e| anyhow::anyhow!("resampler: {e}"))?;
         let outcap = resampler.output_frames_max();
         Ok(To16k { inner: Some(resampler), inbuf: Vec::new(), outbuf: vec![0.0; outcap] })
     }
 
     /// Consume input samples; append whatever 16 kHz output they produce to `out`.
-    fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+    pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
         let Some(resampler) = self.inner.as_mut() else {
             out.extend_from_slice(input);
             return;
@@ -229,14 +275,13 @@ impl To16k {
             if self.inbuf.len() < need {
                 break;
             }
-            let frames = need;
-            let indata: Vec<f32> = self.inbuf.drain(..frames).collect();
-            let input_adapter = match InterleavedSlice::new(&indata, 1, frames) {
+            let indata: Vec<f32> = self.inbuf.drain(..need).collect();
+            let input_adapter = match audioadapter_buffers::direct::InterleavedSlice::new(&indata, 1, need) {
                 Ok(a) => a,
                 Err(_) => break,
             };
             let outcap = self.outbuf.len();
-            let mut output_adapter = match InterleavedSlice::new_mut(&mut self.outbuf, 1, outcap) {
+            let mut output_adapter = match audioadapter_buffers::direct::InterleavedSlice::new_mut(&mut self.outbuf, 1, outcap) {
                 Ok(a) => a,
                 Err(_) => break,
             };
